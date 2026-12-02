@@ -6,8 +6,14 @@
 # (annotation_coverage > 0, filtered before any tile is read). Set on the command line:
 # - annotation_mask_dir: the rectangles' masks (preprocessing/annotation_masks.py on
 #   /mnt/projects/lymph_nodes/annotations/control_tma_2026-11-25/by_slide);
-# - refined_annotation_mask_dir: the stained cells in them (preprocessing/
-#   refined_annotation_masks.py) -> annotation_brown_coverage / _grid, the donor tiles.
+# - refined_annotation_mask_dir: the labelled stained cells in them -> annotation_brown_coverage
+#   / _grid (255, positive: the donor tiles) and label_ignore_coverage / _grid (128, left out of
+#   the training loss). Since 2026-12-02 the CK-cell rule v2 masks (the control TMAs are normal
+#   liver; v2 keeps CK+ cells / ducts, ignores the faint DAB 0.04-0.05 band, negative for dust,
+#   granules and folds): MLflow run "🧪 control-TMA CK-cell rule v2 · masks", folder
+#   rule_v2_control_tma_masks (analysis/control_rule_masks.py; rule check cb686a84). The earlier
+#   refined masks (ab1dd0dd, tiling a318d895) hold covered fractions and were tiled with
+#   min_label 128; with these blocks they would lose their partly covered pixels.
 # Half-tile stride (the data config's eval_stride), as the lymph node lesion donors (val).
 defaults:
   - /experiment/tiling/mmci_hdab_segmentation
@@ -89,12 +95,12 @@ tiling_blocks:
     min_label: 255
     mandatory: false
 
-  # Refined labels: the masks hold each ~1 um pixel's covered fraction (* 255).
+  # Rule masks (~1 um, read at level 0): 255 positive, 128 ignore, 0 negative / unlabelled.
   - _target_: preprocessing.tiling_blocks.OverlayCoverage
     name: annotation_brown_coverage
     uri: ${refined_annotation_mask_dir}
     roi: ${rois.full}
-    min_label: 128
+    min_label: 255
     mandatory: false
 
   - _target_: preprocessing.tiling_blocks.OverlayGrid
@@ -102,7 +108,26 @@ tiling_blocks:
     uri: ${refined_annotation_mask_dir}
     roi: ${rois.full}
     grid: ${grid}
+    min_label: 255
+    mandatory: false
+
+  # The ignore band: label_ignore_grid is the training's ignore grid (configs/experiment/
+  # training/segmentation_common.yaml, ignore_grids), as for the TMA cores.
+  - _target_: preprocessing.tiling_blocks.OverlayCoverage
+    name: label_ignore_coverage
+    uri: ${refined_annotation_mask_dir}
+    roi: ${rois.full}
     min_label: 128
+    max_label: 128
+    mandatory: false
+
+  - _target_: preprocessing.tiling_blocks.OverlayGrid
+    name: label_ignore_grid
+    uri: ${refined_annotation_mask_dir}
+    roi: ${rois.full}
+    grid: ${grid}
+    min_label: 128
+    max_label: 128
     mandatory: false
 
   - _target_: preprocessing.tiling_blocks.OverlayGrid

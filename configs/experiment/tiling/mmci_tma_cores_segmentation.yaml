@@ -9,12 +9,16 @@ defaults:
   - /experiment/tiling/mmci_tmas_segmentation
   - _self_
 
-# The preprocessing/tma_masks.py run's artifacts (run 0bdf3752, 2026-11-01).
+# The preprocessing/tma_masks.py run's artifacts (run 0bdf3752, 2026-11-01): the cores.
 tma_masks_run_uri: mlflow-artifacts:/4/0bdf3752a4144d4b96679a90911df94a/artifacts
+# The cytokeratin masks with the rims 5 um (run 2ddce7f7, rule.rim_um=5.0; the same
+# cores, only labels differ), the default since 2026-12-02 (extent confirmation,
+# coverage 20f14c5a). The masks without rims: ${tma_masks_run_uri}/tma_cytokeratin_masks.
+tma_labels_run_uri: mlflow-artifacts:/4/2ddce7f707e441a7915ae52b159273d0/artifacts
 # Every split at half the tile (eval_stride follows): the training gets each tumour
 # cell centred in some tile (the augmentation turns and flips, but cannot shift the
 # precomputed grids), at 4x the tiles of the 342 cores.
 stride: 112
 tma_cores_dir: ${tma_masks_run_uri}/tma_cores
 tma_cores_table: ${tma_masks_run_uri}/cores.csv
-cytokeratin_mask_dir: ${tma_masks_run_uri}/tma_cytokeratin_masks
+cytokeratin_mask_dir: ${tma_labels_run_uri}/tma_cytokeratin_masks

@@ -21,7 +21,11 @@ scenario: cross-tissue segmentation upsampled
 # configs), so evaluations on these are not comparable with theirs.
 ihc_run_uri: mlflow-artifacts:/4/6e5cfb22dc81414a9c8042ff9f494f00/artifacts
 ihc_test_run_uri: mlflow-artifacts:/4/c57beae2f0ba4b34ae676734756f3634/artifacts
-tma_run_uri: mlflow-artifacts:/4/552e866b7e9d4b65b3b42b1d65a3a4f4/artifacts
+# The TMA cores with the rims-5-um labels (53cca0fa: 552e866b's tiles, only the labels
+# differ), the default since 2026-12-02 (extent confirmation, coverage 20f14c5a). This
+# also gives the TMA val split rim labels, so TMA patch metrics are not comparable with
+# runs on 552e866b (the lymph node metrics are). Without rims: 552e866b.
+tma_run_uri: mlflow-artifacts:/4/53cca0fa3719485e9385bea737d783d5/artifacts
 
 model:
   decode_head:
