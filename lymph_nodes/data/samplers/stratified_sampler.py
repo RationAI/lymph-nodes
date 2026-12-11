@@ -115,9 +115,21 @@ class StratifiedEpochSampler(Sampler[int]):
             slide_of = np.repeat(
                 np.arange(len(sub_datasets)), [len(sub) for sub in sub_datasets]
             )
+            unknown = {
+                *hard_negative_bank.partitions,
+                *hard_negative_bank.external,
+            } - PARTITION_NAMES.keys()
+            if unknown:
+                msg = f"Unknown bank partition(s) {unknown}; expected {set(PARTITION_NAMES)}"
+                raise ValueError(msg)
             hard_negative_bank.setup(
-                eligible=np.isin(labels, [HEALTHY, HEALTHY_BROWNISH, HEALTHY_HARD]),
+                eligible=np.isin(
+                    labels, [PARTITION_NAMES[p] for p in hard_negative_bank.partitions]
+                ),
                 slide_of=slide_of,
+                is_external=np.isin(
+                    labels, [PARTITION_NAMES[p] for p in hard_negative_bank.external]
+                ),
             )
 
         self._indices_by_code = {

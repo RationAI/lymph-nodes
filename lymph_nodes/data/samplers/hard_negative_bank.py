@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
+
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 class HardNegativeBank:
@@ -20,6 +26,11 @@ class HardNegativeBank:
     Tiles with a vivid DAB-stained spot (meta ``vivid``, TileSegmentationDataset's
     ``vivid_dab``) are never banked: a "negative" slide may hold an isolated tumour cell
     the pathologist missed, and mining it would teach it as benign.
+
+    ``partitions`` names the StratifiedEpochSampler partitions whose tiles may be banked:
+    by default the negative lymph node tiles of the main cohort; add ``healthy_external``
+    to mine the external cohort's tumour-free tiles too (two hospitals). The pool's tiles
+    from the partitions in ``external`` are counted in ``stats()`` as ``pool_external``.
     """
 
     def __init__(
@@ -29,21 +40,36 @@ class HardNegativeBank:
         decay: float = 0.5,
         slide_cap: float = 0.05,
         start_epoch: int = 1,
+        partitions: Sequence[str] = ("healthy", "healthy_brownish", "healthy_hard"),
+        external: Sequence[str] = ("healthy_external",),
     ) -> None:
         self.pool_size = pool_size
         self.min_score = min_score
         self.decay = decay
         self.slide_cap = slide_cap
         self.start_epoch = start_epoch
+        self.partitions = tuple(partitions)
+        self.external = tuple(external)
         self._score = np.empty(0, dtype=np.float32)
         self._eligible = np.empty(0, dtype=bool)
         self._slide_of = np.empty(0, dtype=np.int64)
+        self._is_external = np.empty(0, dtype=bool)
         self._vivid_seen = 0
 
-    def setup(self, eligible: np.ndarray, slide_of: np.ndarray) -> None:
-        """Per dataset index: whether it may be banked (a negative lymph node tile), its slide."""
+    def setup(
+        self,
+        eligible: np.ndarray,
+        slide_of: np.ndarray,
+        is_external: np.ndarray | None = None,
+    ) -> None:
+        """Per dataset index: whether it may be banked, its slide, whether it is external."""
         self._eligible = np.asarray(eligible, dtype=bool)
         self._slide_of = np.asarray(slide_of, dtype=np.int64)
+        self._is_external = (
+            np.zeros(len(self._eligible), dtype=bool)
+            if is_external is None
+            else np.asarray(is_external, dtype=bool)
+        )
         self._score = np.full(len(self._eligible), np.nan, dtype=np.float32)
 
     def update(
@@ -89,5 +115,6 @@ class HardNegativeBank:
             "pool_score_mean": float(self._score[pool].mean()) if len(pool) else 0.0,
             "pool_score_min": float(self._score[pool].min()) if len(pool) else 0.0,
             "pool_slides": float(len(np.unique(self._slide_of[pool]))),
+            "pool_external": float(np.count_nonzero(self._is_external[pool])),
             "vivid_seen": float(self._vivid_seen),
         }
