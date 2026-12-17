@@ -17,7 +17,8 @@ class HardNegativeMining(Callback):
     """Feeds the training sampler's HardNegativeBank with the model's own scores.
 
     After every training step: each negative tile of the batch (meta ``label`` at most
-    0.5 — not cancer, no cells pasted) is scored by its most confident cell, from the
+    0.5 — not cancer, no cells pasted — and no tokens spliced in, meta ``spliced``) is
+    scored by its most confident cell, from the
     logits the step returns (SegmentationMetaArch: ``{"loss", "logits"}``), and the
     scores go to the bank of the training sampler (StratifiedEpochSampler's
     ``hard_negative_bank``), with the tiles' dataset indices (meta ``index``) and vivid
@@ -44,6 +45,10 @@ class HardNegativeMining(Callback):
         logits = outputs["logits"].detach().float()
         scores = torch.sigmoid(logits).flatten(1).amax(dim=1).cpu().numpy()
         negative = torch.as_tensor(meta["label"]).float().cpu().numpy() <= 0.5
+        if (
+            "spliced" in meta
+        ):  # token pasting (SegmentationMetaArch): not the tile's own score
+            negative &= ~torch.as_tensor(meta["spliced"]).cpu().numpy().astype(bool)
         vivid = (
             torch.as_tensor(meta["vivid"]).cpu().numpy().astype(bool)
             if "vivid" in meta

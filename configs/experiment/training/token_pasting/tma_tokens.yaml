@@ -1,0 +1,25 @@
+# @package _global_
+
+# Token-level pasting (a fragment, for fits without pixel pasting: data.train.cell_pasting=null). Between the frozen
+# backbone and the head, each tumour-free lymph node tile of the batch gets, with p 0.5, 1-3 blocks of 1x1 or 2x2 tokens
+# (~7 or ~14 um) of the batch's TMA tumour tiles with their targets, and independently, with p 0.5, 1-3 blocks of benign
+# TMA tissue labelled 0 — within the node's tissue (lymph_nodes.modeling.TokenPasting, TileSegmentationDataset
+# paste_region). The rates and counts follow the pixel pasting (CellPasting p 0.5, max_cells 3).
+#
+# Why (2026-12-17, research-notes/ideas/lymph-nodes-token-level-pasting.md): pixel pasting taught paste cues (colour
+# cast, halo; decoy diagnostics 2026-11-18/19) and lowered coverage (hit recall .364 vs .428, ladder readout 79700ed1);
+# the head can be shown TMA tumour among lymph node tokens without any pixel seam. The benign blocks keep "a TMA token in
+# a lymph node" from being a cue by itself. Pre-registered test: analysis/launchers/launch_balance_tokens.py.
+data:
+  train:
+    paste_region: true
+
+model:
+  token_pasting:
+    _target_: lymph_nodes.modeling.TokenPasting
+    p: 0.5
+    benign_p: 0.5
+    pastes: [1, 3]
+    sizes: [1, 2]
+    min_tumour: 0.5
+    recipient_cohorts: [mmci_ihc_2023]

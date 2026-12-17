@@ -1,0 +1,23 @@
+# @package _global_
+
+# Per-component loss weights (a fragment): each positive component of a batch's targets (8-connected cells with target
+# >= 0.5) of at least 4 cells (~1/3 of a tumour cell) weighs the same in total — a cell of a component of n cells weighs
+# (P / K) / n, P the batch's cells in such components and K their number — at most 20; the rest weigh 1. A component of
+# <= 39 cells (~3 tumour cells) touching the TMA ignore band is not counted (its size is unknown). Training loss only.
+# (lymph_nodes.segmentation_meta_arch.component_weights, lymph_nodes.data.components.component_cells.)
+#
+# Why (2026-12-17, research-notes/ideas/lymph-nodes-component-balanced-tma.md; arXiv:2612.13994 Eq. 7, blob loss
+# arXiv:2205.08209): the lesions to find are single cells or a few, but in the TMA positives components <= 3 cells hold
+# 1.4 % of the positive cells (census tma-census, 2026-12-17): the loss is spent on tumour sheets.
+data:
+  train:
+    component_sizes: true
+    component_small_cells: 39
+
+model:
+  component_weight_cap: 20.0
+  component_min_cells: 4
+#
+# The cap, by a rule stated before the simulation (smallest of 5 / 10 / 20 at which components <= 39 cells get >= 20 % of
+# the positive loss weight in the median simulated batch of the recipe's mix, 112 tumour + 42 low-coverage TMA + 12 control
+# tiles): 20 (census tma-census3, 2026-12-17: small share 1.5 % -> 26.5 %, cap 10 18.6 %; positive weight kept 88 %).

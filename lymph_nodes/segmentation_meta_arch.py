@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from lightning.pytorch.utilities.types import OptimizerLRScheduler
     from torch import Tensor
 
+    from lymph_nodes.modeling.token_pasting import TokenPasting
     from lymph_nodes.typedefs import Batch, Input, Outputs
 
 
@@ -93,6 +94,22 @@ class SegmentationMetaArch(MetaArch):
     The frozen backbone is left out of checkpoints (it is reloaded from the hub); a
     backbone with trainable weights (FrozenFoundationModel's LoRA) has them trained with
     the head and kept in checkpoints.
+
+    Two training options, off by default (2026-12-17):
+
+    - ``component_weight_cap``: per-component loss weights (research-notes/ideas/
+      lymph-nodes-component-balanced-tma.md; arXiv:2612.13994 Eq. 7, blob loss
+      arXiv:2205.08209): each positive component of the batch's targets (meta
+      ``component_cells``, TileSegmentationDataset ``component_sizes``) of at least
+      ``component_min_cells`` cells weighs the same in total — a cell of a component
+      of n cells gets (P / K) / n, P the batch's cells in such components and K their
+      number, so the positives' total weight stays as without, moved from the tumour
+      sheets to the small components — capped at ``component_weight_cap``. Other
+      cells weigh 1. Training loss only; validation is unweighted.
+    - ``token_pasting``: lymph_nodes.modeling.TokenPasting between the backbone and the
+      head (training only; meta ``paste_region``), its splices' counts logged as
+      ``train/token_pasting/<count>``; the tiles it splices into are flagged (meta
+      ``spliced``) for HardNegativeMining, which leaves them out of its bank.
     """
 
     def __init__(
@@ -108,6 +125,9 @@ class SegmentationMetaArch(MetaArch):
         warmup_steps: int = 0,
         min_lr_ratio: float = 0.0,
         ema_decay: float | None = None,
+        component_weight_cap: float | None = None,
+        component_min_cells: int = 4,
+        token_pasting: TokenPasting | None = None,
     ) -> None:
         super().__init__(
             backbone,
@@ -118,6 +138,12 @@ class SegmentationMetaArch(MetaArch):
         )
         self.tile_score = tile_score
         self.tile_region = tile_region
+        if component_weight_cap is not None and token_pasting is not None:
+            # The component sizes come from the dataset, before any splice.
+            raise ValueError("component weights and token pasting are not combined")
+        self.component_weight_cap = component_weight_cap
+        self.component_min_cells = component_min_cells
+        self.token_pasting = token_pasting
         self.lr_schedule = lr_schedule
         self.warmup_steps = warmup_steps
         self.min_lr_ratio = min_lr_ratio
@@ -152,7 +178,9 @@ class SegmentationMetaArch(MetaArch):
         self.test_patch_metrics = _patch_metric_sets(patch_metrics, "test")
 
     def forward(self, x: Input) -> Outputs:
-        features = self.backbone(x)
+        return self._head(self.backbone(x), x)
+
+    def _head(self, features: Tensor, x: Input) -> Outputs:
         # Training steps the head; its weight average, if kept, evaluates.
         head = (
             self.ema_head.module
@@ -296,9 +324,30 @@ class SegmentationMetaArch(MetaArch):
 
     def training_step(self, batch: Batch, batch_idx: int) -> dict[str, Tensor]:  # type: ignore[override]
         tiles, grids, meta = batch
-        logits = self._logits(tiles, grids)
         ignore = meta.get("ignore_grid")
-        loss = self._loss(logits, grids, ignore)
+        if self.token_pasting is not None:
+            features, grids, ignore, spliced = self.token_pasting(
+                self.backbone(tiles), grids, ignore, meta
+            )
+            meta["spliced"] = spliced  # for HardNegativeMining
+            logits = self._resized(self._head(features, tiles), grids)
+            for name, value in self.token_pasting.last_stats.items():
+                self.log(f"train/token_pasting/{name}", value, on_epoch=True)
+        else:
+            logits = self._logits(tiles, grids)
+        extra = None
+        if self.component_weight_cap is not None:
+            if "component_cells" not in meta:
+                raise ValueError(
+                    "component weights need meta component_cells "
+                    "(TileSegmentationDataset component_sizes)"
+                )
+            extra = component_weights(
+                meta["component_cells"].to(grids.device),
+                self.component_min_cells,
+                self.component_weight_cap,
+            )
+        loss = self._loss(logits, grids, ignore, extra)
         self.log("train/loss", loss, on_step=True, prog_bar=True)
         self._log_terms("train", logits.detach(), grids, ignore, on_step=True)
         # The logits too, for callbacks on the step's predictions (HardNegativeMining).
@@ -325,11 +374,21 @@ class SegmentationMetaArch(MetaArch):
             if name != "dice" or has_tumour:
                 self.log(f"{phase}/loss/{name}", value, **log_kwargs)
 
-    def _loss(self, logits: Tensor, grids: Tensor, ignore: Tensor | None) -> Tensor:
-        """The criterion, the patches weighted by the share of them with a known label."""
-        if ignore is None:
+    def _loss(
+        self,
+        logits: Tensor,
+        grids: Tensor,
+        ignore: Tensor | None,
+        extra: Tensor | None = None,
+    ) -> Tensor:
+        """The criterion, the patches weighted by the share of them with a known label (and ``extra``)."""
+        if ignore is None and extra is None:
             return self.criterion(logits, grids.float())
-        weights = 1 - ignore.to(grids.device).float()
+        weights = torch.ones_like(grids, dtype=torch.float32)
+        if ignore is not None:
+            weights = weights * (1 - ignore.to(grids.device).float())
+        if extra is not None:
+            weights = weights * extra
         return self.criterion(logits, grids.float(), weights=weights)
 
     def validation_step(self, batch: Batch, batch_idx: int) -> Outputs:
@@ -355,7 +414,11 @@ class SegmentationMetaArch(MetaArch):
 
     def _logits(self, tiles: Tensor, grids: Tensor) -> Tensor:
         """Per-patch logits on the grid of the targets (B, g, g)."""
-        logits = self(tiles)
+        return self._resized(self(tiles), grids)
+
+    @staticmethod
+    def _resized(logits: Tensor, grids: Tensor) -> Tensor:
+        """Logits bilinearly resized to the targets' grid where it differs."""
         if logits.shape[-2:] != grids.shape[-2:]:
             logits = F.interpolate(
                 logits.unsqueeze(1), size=grids.shape[-2:], mode="bilinear"
@@ -421,6 +484,23 @@ class SegmentationMetaArch(MetaArch):
         return tile_scores(
             torch.sigmoid(logits.float()), meta, self.tile_score, self.tile_region
         )
+
+
+def component_weights(sizes: Tensor, min_cells: int, cap: float) -> Tensor:
+    """Per-cell loss weights that give each positive component of the batch the same total (see the class).
+
+    ``sizes`` (B, g, g): the size (cells) of each cell's positive component, 0 outside
+    (meta ``component_cells``). Components of at least ``min_cells`` cells: a cell of a
+    component of n cells weighs (P / K) / n, at most ``cap``; every other cell 1.
+    """
+    sizes = sizes.float()
+    counted = sizes >= max(min_cells, 1)
+    if not bool(counted.any()):
+        return torch.ones_like(sizes)
+    total = counted.sum()  # P: cells in counted components
+    components = (1 / sizes[counted]).sum()  # K: each component's cells sum to 1
+    weights = ((total / components) / sizes.clamp_min(1)).clamp(max=cap)
+    return torch.where(counted, weights, torch.ones_like(sizes))
 
 
 def _patch_metric_sets(metrics: MetricCollection, phase: str) -> nn.ModuleDict:

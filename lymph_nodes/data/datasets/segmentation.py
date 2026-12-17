@@ -8,7 +8,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from lymph_nodes.data.augmentations import DAB, cells_to_pixels, rgb_to_hed
+from lymph_nodes.data.augmentations import DAB, cells_to_pixels, rgb_to_hed, tissue_mask
+from lymph_nodes.data.components import component_cells, pixels_to_cells
 from lymph_nodes.data.datasets.embedding import (
     CANCER_CODES,
     HEALTHY,
@@ -77,6 +78,19 @@ class TileSegmentationDataset(EmbeddingClassificationDataset):
     partitions), and the brown spots of other healthy_brownish tiles as negatives;
     ``augmentation`` then changes every tile's orientation, stain and focus, its target
     grid alike. Each worker draws from its own generator.
+
+    Two options for training, off by default (2026-12-17, research-notes/ideas/
+    lymph-nodes-component-balanced-tma.md and lymph-nodes-token-level-pasting.md):
+
+    - ``component_sizes``: meta ``component_cells``, float32 (grid, grid), per cell the
+      size (cells) of the positive component of the final target grid it belongs to, 0
+      outside, and 0 for a component of at most ``component_small_cells`` cells touching
+      the ignore label (lymph_nodes.data.components.component_cells) — for
+      SegmentationMetaArch's per-component loss weights.
+    - ``paste_region``: meta ``paste_region``, uint8 (grid, grid), 1 where tokens may be
+      spliced into the tile (SegmentationMetaArch's ``token_pasting``): its tissue cells
+      (the tissue grid, or the pixels' tissue_mask without one), within the lymph node
+      where the tile has a node grid. Turned with the tile by the augmentation.
     """
 
     def __init__(
@@ -98,8 +112,14 @@ class TileSegmentationDataset(EmbeddingClassificationDataset):
         vivid_pixels: int = 100,
         augmentation: TileAugmentation | None = None,
         cell_pasting: CellPasting | None = None,
+        component_sizes: bool = False,
+        component_small_cells: int = 39,
+        paste_region: bool = False,
     ) -> None:
         self.augmentation = augmentation
+        self.component_sizes = component_sizes
+        self.component_small_cells = component_small_cells
+        self.paste_region = paste_region
         self.cell_pasting = cell_pasting
         self._generator: np.random.Generator | None = None
         self.target_grids = list(target_grids)
@@ -312,8 +332,14 @@ class TileSegmentationDataset(EmbeddingClassificationDataset):
         # The tiling's tissue (per patch), where the augmentations need it.
         tissue = (
             self._take_grid("tissue_grid", index.rows[batch])
-            if (self.augmentation or self.cell_pasting)
+            if (self.augmentation or self.cell_pasting or self.paste_region)
             and "tissue_grid" in self.tiles.column_names
+            else None
+        )
+        # Where tokens may be spliced: within the node where the tile has a node grid.
+        region_node = (
+            self._take_grid("node_grid", index.rows[batch])
+            if self.paste_region and "node_grid" in self.tiles.column_names
             else None
         )
         samples: list[SegmentationSample] = []
@@ -356,14 +382,52 @@ class TileSegmentationDataset(EmbeddingClassificationDataset):
                 tile, grid = self._paste(tile, grid, slide, where, inside)
                 if grid.max() > 0:  # cells pasted
                     meta["label"] = 1.0
-            if self.augmentation is not None:
-                tile, grid, ignore = self.augmentation(
-                    tile, grid, self._rng(), pixels, ignore
+            region = None
+            if self.paste_region:
+                region = self._paste_region(
+                    tile,
+                    None if tissue is None or not tissue[1][i] else tissue[0][i],
+                    None
+                    if region_node is None or not region_node[1][i]
+                    else region_node[0][i],
                 )
+            if self.augmentation is not None:
+                # The region turns with the tile: stacked behind the ignore grid, which
+                # the augmentation only turns and flips (along its first two axes).
+                stacked = ignore
+                if region is not None:
+                    base = np.zeros_like(grid) if ignore is None else ignore
+                    stacked = np.stack([base, region], axis=-1)
+                tile, grid, stacked = self.augmentation(
+                    tile, grid, self._rng(), pixels, stacked
+                )
+                if region is not None:
+                    assert stacked is not None
+                    region = stacked[..., 1]
+                    stacked = None if ignore is None else stacked[..., 0]
+                ignore = stacked
             if ignore is not None:
-                meta["ignore_grid"] = ignore
+                meta["ignore_grid"] = np.ascontiguousarray(ignore)
+            if region is not None:
+                meta["paste_region"] = (region >= 0.5).astype(np.uint8)
+            if self.component_sizes:
+                meta["component_cells"] = component_cells(
+                    grid, ignore, self.component_small_cells
+                )
             samples.append((tile, grid, meta))
         return samples
+
+    def _paste_region(
+        self, tile: np.ndarray, tissue: np.ndarray | None, node: np.ndarray | None
+    ) -> np.ndarray:
+        """Cells where tokens may be spliced: float32 (grid, grid), 1 or 0 (see the class)."""
+        if tissue is not None:
+            region = tissue.reshape(self.grid, self.grid) >= 128
+        else:
+            region = pixels_to_cells(tissue_mask(tile), self.grid) >= 0.5
+        if node is not None:
+            region &= node.reshape(self.grid, self.grid) >= 128
+        return region.astype(np.float32)
 
     def _cell_pixels(self, cells: np.ndarray, size: int) -> np.ndarray:
         """A grid column's cells (>= half covered) as a (size, size) pixel mask."""
