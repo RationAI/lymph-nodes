@@ -381,15 +381,17 @@ class SegmentationMetaArch(MetaArch):
         ignore: Tensor | None,
         extra: Tensor | None = None,
     ) -> Tensor:
-        """The criterion, the patches weighted by the share of them with a known label (and ``extra``)."""
-        if ignore is None and extra is None:
-            return self.criterion(logits, grids.float())
-        weights = torch.ones_like(grids, dtype=torch.float32)
-        if ignore is not None:
-            weights = weights * (1 - ignore.to(grids.device).float())
-        if extra is not None:
-            weights = weights * extra
-        return self.criterion(logits, grids.float(), weights=weights)
+        """The criterion, the patches weighted by the share of them with a known label.
+
+        ``extra`` (the per-component weights) goes to the criterion as its ``scale``
+        (DiceFocalLoss): linear in every term, apart from the known-label weights, which
+        are in [0, 1] — weights above 1 among them would enter Dice's overlap squared.
+        """
+        kwargs = {} if extra is None else {"scale": extra}
+        if ignore is None:
+            return self.criterion(logits, grids.float(), **kwargs)
+        weights = 1 - ignore.to(grids.device).float()
+        return self.criterion(logits, grids.float(), weights=weights, **kwargs)
 
     def validation_step(self, batch: Batch, batch_idx: int) -> Outputs:
         logits, keep = self._evaluate(batch, "validation", self.val_patch_metrics)

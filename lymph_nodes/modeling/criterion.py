@@ -65,6 +65,14 @@ class DiceFocalLoss(nn.Module):
     [0, 1]), weights each patch in every term, e.g. 0 for a patch whose label is
     unknown (SegmentationMetaArch: 1 - its ignore grid); the per-patch terms are then
     their weighted means. Computed in float32 whatever the training precision.
+
+    ``scale``, if given (the shape of the targets, >= 0; 2026-12-17, SegmentationMetaArch's
+    per-component weights, which reach 20), multiplies each patch's share linearly in the
+    focal, asl and Dice terms: focal and asl ``sum(loss * w * s) / sum(w * s)``, Dice
+    ``1 - (2 * sum(s * p_w * t_w) + smooth) / (sum(s * p_w) + sum(s * t_w) + smooth)``
+    with ``p_w``, ``t_w`` as without (so the loss stays in [0, 1] for any scale; folding a
+    scale above 1 into ``weights`` would enter Dice's overlap squared and drive it
+    negative). The tile and rank terms ignore it. Without it, every term is as before.
     """
 
     def __init__(
@@ -105,9 +113,13 @@ class DiceFocalLoss(nn.Module):
         self.smooth = smooth
 
     def forward(
-        self, logits: Tensor, targets: Tensor, weights: Tensor | None = None
+        self,
+        logits: Tensor,
+        targets: Tensor,
+        weights: Tensor | None = None,
+        scale: Tensor | None = None,
     ) -> Tensor:
-        parts = self.components(logits, targets, weights)
+        parts = self.components(logits, targets, weights, scale)
         loss = logits.new_zeros((), dtype=torch.float32)
         for name, weight in self._weights().items():
             if name in parts:
@@ -124,29 +136,40 @@ class DiceFocalLoss(nn.Module):
         }
 
     def components(
-        self, logits: Tensor, targets: Tensor, weights: Tensor | None = None
+        self,
+        logits: Tensor,
+        targets: Tensor,
+        weights: Tensor | None = None,
+        scale: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """The terms with a weight, unweighted: {"focal", "dice", "tile", "asl", "rank"}."""
         logits, targets = logits.float(), targets.float()
         weights = torch.ones_like(targets) if weights is None else weights.float()
-        terms = {
-            "focal": self._focal,
-            "dice": self._dice,
-            "tile": self._tile,
-            "asl": self._asl,
-            "rank": self._rank,
-        }
-        return {
-            name: terms[name](logits, targets, weights)
-            for name, weight in self._weights().items()
-            if weight
-        }
+        scaled = {"focal": self._focal, "dice": self._dice, "asl": self._asl}
+        plain = {"tile": self._tile, "rank": self._rank}
+        out = {}
+        for name, weight in self._weights().items():
+            if not weight:
+                continue
+            if name in scaled:
+                out[name] = scaled[name](logits, targets, weights, scale)
+            else:
+                out[name] = plain[name](logits, targets, weights)
+        return out
 
-    def _focal(self, logits: Tensor, targets: Tensor, weights: Tensor) -> Tensor:
+    def _focal(
+        self,
+        logits: Tensor,
+        targets: Tensor,
+        weights: Tensor,
+        scale: Tensor | None = None,
+    ) -> Tensor:
         bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
         loss = (targets - torch.sigmoid(logits)).abs().pow(self.gamma) * bce
         if self.alpha is not None:
             loss = loss * (self.alpha * targets + (1 - self.alpha) * (1 - targets))
+        if scale is not None:
+            weights = weights * scale.float()
         return (loss * weights).sum() / weights.sum().clamp_min(1e-6)
 
     def _tile_scores(
@@ -169,7 +192,13 @@ class DiceFocalLoss(nn.Module):
         loss = F.binary_cross_entropy_with_logits(top, target, reduction="none")
         return (loss * valid.float()).sum() / valid.float().sum().clamp_min(1)
 
-    def _asl(self, logits: Tensor, targets: Tensor, weights: Tensor) -> Tensor:
+    def _asl(
+        self,
+        logits: Tensor,
+        targets: Tensor,
+        weights: Tensor,
+        scale: Tensor | None = None,
+    ) -> Tensor:
         p = torch.sigmoid(logits)
         positive = (1 - p).pow(self.asl_gamma_pos) * F.logsigmoid(logits)
         shifted = (p - self.asl_clip).clamp_min(0)
@@ -177,6 +206,8 @@ class DiceFocalLoss(nn.Module):
             (1 - shifted).clamp_min(1e-8)
         )
         loss = -(targets * positive + (1 - targets) * negative)
+        if scale is not None:
+            weights = weights * scale.float()
         return (loss * weights).sum() / weights.sum().clamp_min(1e-6)
 
     def _rank(self, logits: Tensor, targets: Tensor, weights: Tensor) -> Tensor:
@@ -189,8 +220,19 @@ class DiceFocalLoss(nn.Module):
         gap = positive[:, None] - hardest[None, :]
         return F.softplus(self.rank_margin - gap).mean()
 
-    def _dice(self, logits: Tensor, targets: Tensor, weights: Tensor) -> Tensor:
+    def _dice(
+        self,
+        logits: Tensor,
+        targets: Tensor,
+        weights: Tensor,
+        scale: Tensor | None = None,
+    ) -> Tensor:
         probabilities = torch.sigmoid(logits) * weights
         targets = targets * weights
-        overlap = 2 * (probabilities * targets).sum() + self.smooth
-        return 1 - overlap / (probabilities.sum() + targets.sum() + self.smooth)
+        if scale is None:
+            overlap = 2 * (probabilities * targets).sum() + self.smooth
+            return 1 - overlap / (probabilities.sum() + targets.sum() + self.smooth)
+        scale = scale.float()
+        overlap = 2 * (scale * probabilities * targets).sum() + self.smooth
+        total = (scale * probabilities).sum() + (scale * targets).sum() + self.smooth
+        return 1 - overlap / total
